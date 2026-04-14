@@ -42,6 +42,7 @@ import torch.nn.functional as F
 import torch.nn as nn
 from contextlib import nullcontext
 import csv
+import statistics
 
 # ==========================================
 # [Added] Import Profiler Components
@@ -263,6 +264,344 @@ def cleanup():
         dist.destroy_process_group()
 
 
+def _cuda_event(device):
+    if torch.cuda.is_available():
+        return torch.cuda.Event(enable_timing=True)
+    return None
+
+
+def _elapsed_ms(start_event, end_event):
+    if start_event is None or end_event is None:
+        return 0.0
+    end_event.synchronize()
+    return float(start_event.elapsed_time(end_event))
+
+
+def _append_timing_pair(step_event_pairs, start_event, end_event):
+    if start_event is None or end_event is None:
+        return
+    step_event_pairs.append((start_event, end_event))
+
+
+def _finalize_timing_pairs(step_event_pairs):
+    if not step_event_pairs:
+        return []
+    step_event_pairs[-1][1].synchronize()
+    return [float(start.elapsed_time(end)) for start, end in step_event_pairs]
+
+
+def _run_model_step(model_fn, args, xt, t, y, m):
+    if args.sampler == 'gd':
+        out = model_fn(xt, t, y, args.cfg_scale)
+    else:
+        x_ = xt + args.stepsize * m * args.mu
+        out = model_fn(x_, t, y, args.cfg_scale)
+    if not torch.is_tensor(out):
+        out = out[0]
+    return out
+
+
+def _sampler_input(args, xt, m):
+    if args.sampler == 'gd':
+        return xt
+    return xt + args.stepsize * m * args.mu
+
+
+def _run_model_forward_stage(model_energy_fn, args, xt, t, y, m):
+    x_in = _sampler_input(args, xt, m)
+    energy_state = model_energy_fn(x_in, t, y)
+    energy_state["sampler_input"] = x_in
+    return energy_state
+
+
+def _run_model_backward_stage(model_backward_fn, energy_state):
+    return model_backward_fn(energy_state)
+
+
+def sample_latents(
+    xt,
+    t,
+    y,
+    model_fn,
+    args,
+    model_energy_fn=None,
+    model_backward_fn=None,
+    *,
+    quant_model_fns=None,
+    quant_metrics=None,
+    compare_quant=False,
+    mem_tracker=None,
+    total=0,
+    benchmark_enabled=False,
+):
+    m = torch.zeros_like(xt)
+    step_event_pairs = []
+    loop_start = _cuda_event(xt.device)
+    loop_end = _cuda_event(xt.device)
+
+    if loop_start is not None:
+        loop_start.record()
+
+    with record_function("Sampling_Loop"):
+        if args.cross_step_mode == "approx":
+            with record_function("Model_Inference_Step_ColdStart"):
+                step_start = _cuda_event(xt.device) if benchmark_enabled else None
+                step_end = _cuda_event(xt.device) if benchmark_enabled else None
+                if step_start is not None:
+                    step_start.record()
+                out = _run_model_step(model_fn, args, xt, t, y, m)
+                if step_end is not None:
+                    step_end.record()
+
+            if benchmark_enabled:
+                _append_timing_pair(step_event_pairs, step_start, step_end)
+
+            if compare_quant and total == 0:
+                for qt, qfn in quant_model_fns.items():
+                    with record_function(f"Quant_Comparison_ColdStart_{qt}"):
+                        if args.sampler == 'gd':
+                            out_q = qfn(xt, t, y, args.cfg_scale)
+                        else:
+                            x_ = xt + args.stepsize * m * args.mu
+                            out_q = qfn(x_, t, y, args.cfg_scale)
+                        if not torch.is_tensor(out_q):
+                            out_q = out_q[0]
+                        norm_l2 = (torch.norm(out_q - out) / torch.norm(out)).item()
+                        quant_metrics[qt].append((0, norm_l2))
+
+            if args.sampler == 'ngd':
+                m = out
+
+            xt = xt + out * args.stepsize
+            t += args.stepsize
+
+            for step in range(args.num_sampling_steps - 2):
+                out_prev = out
+                step_start = _cuda_event(xt.device) if benchmark_enabled else None
+                step_end = _cuda_event(xt.device) if benchmark_enabled else None
+                with record_function("Model_Inference_Step"):
+                    if step_start is not None:
+                        step_start.record()
+                    out = _run_model_step(model_fn, args, xt, t, y, m)
+                    if step_end is not None:
+                        step_end.record()
+
+                if benchmark_enabled:
+                    _append_timing_pair(step_event_pairs, step_start, step_end)
+
+                if compare_quant and total == 0:
+                    for qt, qfn in quant_model_fns.items():
+                        with record_function(f"Quant_Comparison_Step_{qt}"):
+                            if args.sampler == 'gd':
+                                out_q = qfn(xt, t, y, args.cfg_scale)
+                            else:
+                                x_ = xt + args.stepsize * m * args.mu
+                                out_q = qfn(x_, t, y, args.cfg_scale)
+                            if not torch.is_tensor(out_q):
+                                out_q = out_q[0]
+                            norm_l2 = (torch.norm(out_q - out) / torch.norm(out)).item()
+                            quant_metrics[qt].append((step + 1, norm_l2))
+
+                update_out = out if step == 0 else out_prev
+                if args.sampler == 'ngd':
+                    m = update_out
+                xt = xt + update_out * args.stepsize
+                t += args.stepsize
+
+                if total == 0 and step % 50 == 0 and mem_tracker is not None:
+                    mem_tracker.track_step(step)
+        elif args.cross_step_mode == "stream_exact":
+            compute_stream = torch.cuda.Stream(device=xt.device)
+            inputs_ready_event = torch.cuda.Event()
+            outputs_ready_event = torch.cuda.Event()
+            default_stream = torch.cuda.current_stream()
+
+            with record_function("Model_Inference_Step_ColdStart"):
+                step_start = _cuda_event(xt.device) if benchmark_enabled else None
+                step_end = _cuda_event(xt.device) if benchmark_enabled else None
+                if step_start is not None:
+                    step_start.record()
+                out = _run_model_step(model_fn, args, xt, t, y, m)
+                if step_end is not None:
+                    step_end.record()
+
+            if benchmark_enabled:
+                _append_timing_pair(step_event_pairs, step_start, step_end)
+
+            if args.sampler == 'ngd':
+                m = out
+
+            next_xt = xt + out * args.stepsize
+            next_t = t + args.stepsize
+            update_out = out
+
+            for step in range(args.num_sampling_steps - 2):
+                with record_function("CrossStep_Prepare_Next_Inputs"):
+                    xt_for_compute = next_xt
+                    t_for_compute = next_t
+                    m_for_compute = m
+                    inputs_ready_event.record(default_stream)
+
+                step_start = _cuda_event(xt.device) if benchmark_enabled else None
+                step_end = _cuda_event(xt.device) if benchmark_enabled else None
+                with record_function("Model_Inference_Step_Stream"):
+                    with torch.cuda.stream(compute_stream):
+                        compute_stream.wait_event(inputs_ready_event)
+                        if step_start is not None:
+                            step_start.record(compute_stream)
+                        next_out_async = _run_model_step(model_fn, args, xt_for_compute, t_for_compute, y, m_for_compute)
+                        if step_end is not None:
+                            step_end.record(compute_stream)
+                        outputs_ready_event.record(compute_stream)
+
+                with record_function("CrossStep_Default_Stream_Work"):
+                    xt = next_xt
+                    t = next_t
+                    if args.sampler == 'ngd':
+                        m = update_out
+
+                    if total == 0 and step % 50 == 0 and mem_tracker is not None:
+                        mem_tracker.track_step(step)
+
+                with record_function("CrossStep_Wait_For_Output"):
+                    default_stream.wait_event(outputs_ready_event)
+
+                with record_function("CrossStep_Consume_Output"):
+                    out = next_out_async
+
+                if benchmark_enabled:
+                    _append_timing_pair(step_event_pairs, step_start, step_end)
+
+                update_out = out
+                next_xt = xt + update_out * args.stepsize
+                next_t = t + args.stepsize
+
+            xt = next_xt
+            t = next_t
+        elif args.cross_step_mode == "stream_approx":
+            if args.ebm != "dot":
+                raise ValueError("cross-step-mode=stream_approx currently requires --ebm dot")
+            if args.sampler != "gd":
+                raise ValueError("cross-step-mode=stream_approx currently requires --sampler gd")
+            if model_energy_fn is None or model_backward_fn is None:
+                raise ValueError("stream_approx requires split forward/backward model functions")
+
+            num_updates = max(args.num_sampling_steps - 1, 0)
+            if num_updates == 0:
+                pass
+            else:
+                compute_streams = [
+                    torch.cuda.Stream(device=xt.device),
+                    torch.cuda.Stream(device=xt.device),
+                ]
+                default_stream = torch.cuda.current_stream()
+
+                def launch_step_async(x_in, t_in, step_idx):
+                    stream = compute_streams[step_idx % len(compute_streams)]
+                    done_event = torch.cuda.Event()
+                    step_start = _cuda_event(xt.device) if benchmark_enabled else None
+                    step_end = _cuda_event(xt.device) if benchmark_enabled else None
+                    with torch.cuda.stream(stream):
+                        if step_start is not None:
+                            step_start.record(stream)
+                        with record_function("CrossStep_Fwd"):
+                            energy_state = _run_model_forward_stage(model_energy_fn, args, x_in, t_in, y, m)
+                        with record_function("CrossStep_Bwd"):
+                            grad = _run_model_backward_stage(model_backward_fn, energy_state)
+                        if step_end is not None:
+                            step_end.record(stream)
+                        done_event.record(stream)
+                    return {
+                        "grad": grad,
+                        "done_event": done_event,
+                        "step_start": step_start,
+                        "step_end": step_end,
+                    }
+
+                # Warmup step 0: exact.
+                step0 = launch_step_async(xt, t, 0)
+                with record_function("CrossStep_Wait"):
+                    default_stream.wait_event(step0["done_event"])
+                grad0 = step0["grad"]
+                _append_timing_pair(step_event_pairs, step0["step_start"], step0["step_end"])
+                xt = xt + grad0 * args.stepsize
+                t = t + args.stepsize
+
+                if num_updates == 1:
+                    pass
+                else:
+                    pending_step = launch_step_async(xt, t, 1)
+                    lag_grad = grad0
+                    curr_xt = xt
+                    curr_t = t
+
+                    for step in range(1, num_updates):
+                        with record_function("CrossStep_Update"):
+                            next_xt = curr_xt + lag_grad * args.stepsize
+                            next_t = curr_t + args.stepsize
+
+                        next_pending_step = None
+                        if step < num_updates - 1:
+                            next_pending_step = launch_step_async(next_xt, next_t, step + 1)
+
+                        with record_function("CrossStep_Wait"):
+                            default_stream.wait_event(pending_step["done_event"])
+
+                        _append_timing_pair(step_event_pairs, pending_step["step_start"], pending_step["step_end"])
+                        lag_grad = pending_step["grad"]
+                        xt = next_xt
+                        t = next_t
+                        curr_xt = next_xt
+                        curr_t = next_t
+
+                        if total == 0 and step % 50 == 0 and mem_tracker is not None:
+                            mem_tracker.track_step(step)
+
+                        pending_step = next_pending_step
+        else:
+            for step in range(args.num_sampling_steps - 1):
+                step_start = _cuda_event(xt.device) if benchmark_enabled else None
+                step_end = _cuda_event(xt.device) if benchmark_enabled else None
+                with record_function("Model_Inference_Step"):
+                    if step_start is not None:
+                        step_start.record()
+                    out = _run_model_step(model_fn, args, xt, t, y, m)
+                    if step_end is not None:
+                        step_end.record()
+
+                if benchmark_enabled:
+                    _append_timing_pair(step_event_pairs, step_start, step_end)
+
+                if compare_quant and total == 0:
+                    for qt, qfn in quant_model_fns.items():
+                        with record_function(f"Quant_Comparison_Step_{qt}"):
+                            if args.sampler == 'gd':
+                                out_q = qfn(xt, t, y, args.cfg_scale)
+                            else:
+                                x_ = xt + args.stepsize * m * args.mu
+                                out_q = qfn(x_, t, y, args.cfg_scale)
+                            if not torch.is_tensor(out_q):
+                                out_q = out_q[0]
+                            norm_l2 = (torch.norm(out_q - out) / torch.norm(out)).item()
+                            quant_metrics[qt].append((step, norm_l2))
+
+                if args.sampler == 'ngd':
+                    m = out
+                xt = xt + out * args.stepsize
+                t += args.stepsize
+
+                if total == 0 and step % 50 == 0 and mem_tracker is not None:
+                    mem_tracker.track_step(step)
+
+    if loop_end is not None:
+        loop_end.record()
+
+    return xt, {
+        "step_timings_ms": _finalize_timing_pairs(step_event_pairs),
+        "sampling_loop_ms": _elapsed_ms(loop_start, loop_end),
+    }
+
+
 def main(args):
     """
     Trains a new EqM model.
@@ -380,23 +719,30 @@ def main(args):
         y_null = torch.tensor([1000] * n, device=device)
         ys = torch.cat([ys, y_null], 0)
         sample_model_kwargs = dict(y=ys, cfg_scale=args.cfg_scale)
-        model_fn = ema.forward_with_cfg
+        model_fn = lambda x, t, y, cfg_scale: ema.forward_with_cfg(x, t, y, cfg_scale)
+        model_energy_fn = lambda x, t, y: ema.forward_with_cfg_energy(x, t, y, args.cfg_scale)
+        model_backward_fn = lambda energy_state: ema.backward_input_grad(energy_state, cfg_scale=args.cfg_scale)
     else:
         sample_model_kwargs = dict(y=ys)
-        model_fn = ema.forward
+        model_fn = lambda x, t, y, cfg_scale: ema.forward(x, t, y)
+        model_energy_fn = ema.forward_energy
+        model_backward_fn = ema.backward_input_grad
 
     quant_model_fns = {}  # quant_type -> model_fn
     quant_metrics = {}    # quant_type -> list of (step, normalized_l2)
     if args.compare_quant:
         for qt, ema_q in quant_models.items():
             if use_cfg:
-                quant_model_fns[qt] = ema_q.forward_with_cfg
+                quant_model_fns[qt] = lambda x, t, y, cfg_scale, ema_q=ema_q: ema_q.forward_with_cfg(x, t, y, cfg_scale)
             else:
-                quant_model_fns[qt] = ema_q.forward
+                quant_model_fns[qt] = lambda x, t, y, cfg_scale, ema_q=ema_q: ema_q.forward(x, t, y)
             quant_metrics[qt] = []
 
     if rank == 0:
         os.makedirs(args.folder, exist_ok=True)
+
+    benchmark_rows = []
+    drift_rows = []
         
     # To make things evenly-divisible, we'll sample a bit more than we need and then discard the extra samples:
     total_samples = int(math.ceil(args.num_fid_samples / args.global_batch_size) * args.global_batch_size)
@@ -429,8 +775,8 @@ def main(args):
 
     with profiler_ctx as prof:
         for _ in pbar:
-            # We wrap the inference part with torch.no_grad()
-            with torch.no_grad():
+            sampling_grad_ctx = torch.enable_grad() if args.ebm != 'none' else torch.no_grad()
+            with sampling_grad_ctx:
                 z = torch.randn(n, 4, latent_size, latent_size, device=device)
                 y = torch.randint(0, args.num_classes, (n,), device=device)
                 t = torch.ones((n,), device=device)
@@ -442,158 +788,93 @@ def main(args):
                     t = torch.cat([t, t], 0)
                 
                 xt = z
-                m = torch.zeros_like(xt)
+                t_input = t.clone()
+                y_input = y.clone()
 
                 # Memory snapshot before sampling loop (first iteration only)
                 if total == 0:
                     mem_tracker.snapshot("Before Sampling Loop")
 
-                # Loop over sampling steps
-                # We can add a record_function here to group all steps
-                with record_function("Sampling_Loop"):
-                    if args.cross_step:
-                        # ==========================================
-                        # Cross-step forward setting
-                        # Pattern:
-                        #                         fwd2 -> fwd3 -> ... -> fwdN
-                        # fwd0 -> bwd0 -> fwd1 -> bwd1 -> bwd2 -> bwd3 -> ... -> bwdN
-                        # Uses gradient from previous step for updates after initial steps,
-                        # allowing forward pass to overlap with sample update.
-                        # ==========================================
+                xt, timing_info = sample_latents(
+                    xt,
+                    t_input.clone(),
+                    y_input.clone(),
+                    model_fn,
+                    args,
+                    model_energy_fn=model_energy_fn,
+                    model_backward_fn=model_backward_fn,
+                    quant_model_fns=quant_model_fns,
+                    quant_metrics=quant_metrics,
+                    compare_quant=bool(args.compare_quant),
+                    mem_tracker=mem_tracker,
+                    total=total,
+                    benchmark_enabled=args.benchmark,
+                )
 
-                        # Cold start: fwd0 + bwd0
-                        with record_function("Model_Inference_Step_ColdStart"):
-                            if args.sampler == 'gd':
-                                out = model_fn(xt, t, y, args.cfg_scale)
-                            else:
-                                x_ = xt + args.stepsize * m * args.mu
-                                out = model_fn(x_, t, y, args.cfg_scale)
-
-                        if not torch.is_tensor(out):
-                            out = out[0]
-
-                        # Quantization comparison for cold start
-                        if args.compare_quant and total == 0:
-                            for qt, qfn in quant_model_fns.items():
-                                with record_function(f"Quant_Comparison_ColdStart_{qt}"):
-                                    if args.sampler == 'gd':
-                                        out_q = qfn(xt, t, y, args.cfg_scale)
-                                    else:
-                                        out_q = qfn(x_, t, y, args.cfg_scale)
-                                    if not torch.is_tensor(out_q):
-                                        out_q = out_q[0]
-                                    norm_l2 = (torch.norm(out_q - out) / torch.norm(out)).item()
-                                    quant_metrics[qt].append((0, norm_l2))
-
-                        if args.sampler == 'ngd':
-                            m = out
-
-                        xt = xt + out * args.stepsize
-                        t += args.stepsize
-
-                        # Main cross-step loop
-                        for step in range(args.num_sampling_steps - 2):
-                            # Store previous output
-                            out_prev = out
-
-                            # Forward pass (fwd -> bwd stays the same)
-                            with record_function("Model_Inference_Step"):
-                                if args.sampler == 'gd':
-                                    out = model_fn(xt, t, y, args.cfg_scale)
-                                else:
-                                    x_ = xt + args.stepsize * m * args.mu
-                                    out = model_fn(x_, t, y, args.cfg_scale)
-
-                            if not torch.is_tensor(out):
-                                out = out[0]
-
-                            # Quantization comparison
-                            if args.compare_quant and total == 0:
-                                for qt, qfn in quant_model_fns.items():
-                                    with record_function(f"Quant_Comparison_Step_{qt}"):
-                                        if args.sampler == 'gd':
-                                            out_q = qfn(xt, t, y, args.cfg_scale)
-                                        else:
-                                            out_q = qfn(x_, t, y, args.cfg_scale)
-                                        if not torch.is_tensor(out_q):
-                                            out_q = out_q[0]
-                                        norm_l2 = (torch.norm(out_q - out) / torch.norm(out)).item()
-                                        quant_metrics[qt].append((step + 1, norm_l2))
-
-                            # Cross-step update logic
-                            if step == 0:
-                                # First iteration after cold start: use current gradient
-                                update_out = out
-                            else:
-                                # Subsequent iterations: use previous gradient for overlap
-                                update_out = out_prev
-
-                            if args.sampler == 'ngd':
-                                m = update_out
-
-                            xt = xt + update_out * args.stepsize
-                            t += args.stepsize
-
-                            # Track memory periodically (every 50 steps, first batch only)
-                            if total == 0 and step % 50 == 0:
-                                mem_tracker.track_step(step)
-                    else:
-                        # ==========================================
-                        # Sequential (original) sampling
-                        # Pattern: fwd0 -> bwd0 -> fwd1 -> bwd1 -> ... -> fwdN -> bwdN
-                        # ==========================================
-                        for step in range(args.num_sampling_steps - 1):
-
-                            # [Added] Record specific model inference
-                            with record_function("Model_Inference_Step"):
-                                if args.sampler == 'gd':
-                                    out = model_fn(xt, t, y, args.cfg_scale)
-                                else:
-                                    x_ = xt + args.stepsize * m * args.mu
-                                    out = model_fn(x_, t, y, args.cfg_scale)
-
-                            if not torch.is_tensor(out):
-                                out = out[0]
-
-                            # Quantization comparison
-                            if args.compare_quant and total == 0:
-                                for qt, qfn in quant_model_fns.items():
-                                    with record_function(f"Quant_Comparison_Step_{qt}"):
-                                        if args.sampler == 'gd':
-                                            out_q = qfn(xt, t, y, args.cfg_scale)
-                                        else:
-                                            out_q = qfn(x_, t, y, args.cfg_scale)
-                                        if not torch.is_tensor(out_q):
-                                            out_q = out_q[0]
-                                        norm_l2 = (torch.norm(out_q - out) / torch.norm(out)).item()
-                                        quant_metrics[qt].append((step, norm_l2))
-
-                            if args.sampler == 'ngd':
-                                m = out
-
-                            xt = xt + out * args.stepsize
-                            t += args.stepsize
-
-                            # Track memory periodically (every 50 steps, first batch only)
-                            if total == 0 and step % 50 == 0:
-                                mem_tracker.track_step(step)
+                if args.compare_baseline and args.cross_step_mode != "none":
+                    seq_args = argparse.Namespace(**vars(args))
+                    seq_args.cross_step_mode = "none"
+                    seq_args.cross_step = False
+                    xt_ref, _ = sample_latents(
+                        z.clone(),
+                        t_input.clone(),
+                        y_input.clone(),
+                        model_fn,
+                        seq_args,
+                        model_energy_fn=model_energy_fn,
+                        model_backward_fn=model_backward_fn,
+                        compare_quant=False,
+                        mem_tracker=None,
+                        total=total,
+                        benchmark_enabled=False,
+                    )
+                    xt_compare = xt
+                    if use_cfg:
+                        xt_compare, _ = xt_compare.chunk(2, dim=0)
+                        xt_ref, _ = xt_ref.chunk(2, dim=0)
+                    diff = xt_compare - xt_ref
+                    denom = torch.norm(xt_ref).item()
+                    rel_l2 = torch.norm(diff).item() / denom if denom > 0 else 0.0
+                    drift_rows.append({
+                        "iteration": len(drift_rows),
+                        "rel_l2": rel_l2,
+                        "max_abs": torch.max(torch.abs(diff)).item(),
+                        "mean_abs": torch.mean(torch.abs(diff)).item(),
+                    })
 
                 if use_cfg:
                     xt, _ = xt.chunk(2, dim=0)
+
+                if args.benchmark:
+                    step_timings_ms = timing_info["step_timings_ms"]
+                    warmup_ms = step_timings_ms[0] if step_timings_ms else 0.0
+                    steady_state = step_timings_ms[1:] if len(step_timings_ms) > 1 else []
+                    benchmark_rows.append({
+                        "iteration": len(benchmark_rows),
+                        "sampling_loop_ms": timing_info["sampling_loop_ms"],
+                        "step_count": len(step_timings_ms),
+                        "warmup_step_ms": warmup_ms,
+                        "mean_step_ms": statistics.mean(step_timings_ms) if step_timings_ms else 0.0,
+                        "median_step_ms": statistics.median(step_timings_ms) if step_timings_ms else 0.0,
+                        "steady_state_mean_ms": statistics.mean(steady_state) if steady_state else warmup_ms,
+                        "steady_state_median_ms": statistics.median(steady_state) if steady_state else warmup_ms,
+                    })
                 
                 # Memory snapshot after sampling loop (first iteration only)
                 if total == 0:
                     mem_tracker.snapshot("After Sampling Loop")
 
-                # Decode VAE
+            # Decode VAE
+            with torch.no_grad():
                 with record_function("VAE_Decode"):
                     samples = vae.decode(xt / 0.18215).sample
                     samples = torch.clamp(127.5 * samples + 128.0, 0, 255).permute(0, 2, 3, 1).to("cpu", dtype=torch.uint8).numpy()
 
-                # Memory snapshot after VAE decode (first iteration only)
-                if total == 0:
-                    mem_tracker.snapshot("After VAE Decode")
+            # Memory snapshot after VAE decode (first iteration only)
+            if total == 0:
+                mem_tracker.snapshot("After VAE Decode")
 
+            if not args.skip_save:
                 for i, sample in enumerate(samples):
                     index = i * dist.get_world_size() + rank + total
                     Image.fromarray(sample).save(f"{args.folder}/{index:06d}.png")
@@ -682,7 +963,33 @@ def main(args):
                   f"Mean: {nl2_tensor.mean().item():.6f}  "
                   f"Std: {nl2_tensor.std().item():.6f}")
 
-    if rank == 0:
+    if rank == 0 and args.benchmark and benchmark_rows:
+        benchmark_csv = f"{args.folder}/benchmark_timings.csv"
+        with open(benchmark_csv, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(benchmark_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(benchmark_rows)
+        loop_times = [row["sampling_loop_ms"] for row in benchmark_rows]
+        print("\n[benchmark] Sampling Loop Summary")
+        print(f"  Iterations: {len(benchmark_rows)}")
+        print(f"  Mean loop ms: {statistics.mean(loop_times):.3f}")
+        print(f"  Median loop ms: {statistics.median(loop_times):.3f}")
+        print(f"  Min/Max loop ms: {min(loop_times):.3f} / {max(loop_times):.3f}")
+        print(f"  Saved timing CSV to {benchmark_csv}")
+
+    if rank == 0 and drift_rows:
+        drift_csv = f"{args.folder}/cross_step_drift.csv"
+        with open(drift_csv, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(drift_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(drift_rows)
+        rel_l2_vals = [row["rel_l2"] for row in drift_rows]
+        print("\n[benchmark] Cross-Step Drift Summary")
+        print(f"  Mean rel L2: {statistics.mean(rel_l2_vals):.6f}")
+        print(f"  Median rel L2: {statistics.median(rel_l2_vals):.6f}")
+        print(f"  Saved drift CSV to {drift_csv}")
+
+    if rank == 0 and not args.skip_npz:
         print(f"Creating .npz file with {args.num_fid_samples} samples")
         create_npz_from_sample_folder(args.folder, args.num_fid_samples)
         print("Done!")
@@ -717,9 +1024,12 @@ if __name__ == "__main__":
     # [Added] Profiling Argument
     parser.add_argument("--profile", action='store_true', help="Enable PyTorch Profiler for FLOPs calculation")
 
-    # [Added] Cross-step forward setting
+    # [Added] Cross-step execution modes
     parser.add_argument("--cross-step", action='store_true',
-                        help="Enable cross-step forward setting for overlapped computation")
+                        help="Backward-compatible alias for --cross-step-mode approx")
+    parser.add_argument("--cross-step-mode", type=str, default="none",
+                        choices=["none", "approx", "stream", "stream_exact", "stream_approx"],
+                        help="Cross-step mode: none=sequential baseline, approx=stale-update path, stream/stream_exact=exact multistream prototype, stream_approx=paper-style approximate F/B pipeline")
 
     # [Added] Memory Profiling Argument
     parser.add_argument("--memory-profile", action='store_true',
@@ -729,7 +1039,19 @@ if __name__ == "__main__":
     parser.add_argument("--compare-quant", nargs='+',
                         choices=['nf4', 'fp4', 'int8', 'fp8'], default=None,
                         help="Quantization types to compare against full precision (e.g. --compare-quant nf4 fp4 int8 fp8)")
+    parser.add_argument("--benchmark", action='store_true',
+                        help="Record CUDA-event timing for the sampling loop and save benchmark CSVs")
+    parser.add_argument("--compare-baseline", action='store_true',
+                        help="When used with --cross-step, also run a sequential reference on the same inputs and save drift metrics")
+    parser.add_argument("--skip-save", action='store_true',
+                        help="Skip writing PNG samples to disk; useful for timing-only benchmark runs")
+    parser.add_argument("--skip-npz", action='store_true',
+                        help="Skip building the output .npz archive; useful for timing-only benchmark runs")
 
     parse_transport_args(parser)
     args = parser.parse_args()
+    if args.cross_step and args.cross_step_mode == "none":
+        args.cross_step_mode = "approx"
+    if args.cross_step_mode == "stream":
+        args.cross_step_mode = "stream_exact"
     main(args)

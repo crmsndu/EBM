@@ -232,6 +232,64 @@ class EqM(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
+    def _forward_nn(self, x0, t, y):
+        with record_function("EBM/NN"):
+            if self.uncond:  # removes noise/time conditioning by setting to 0
+                t = torch.zeros_like(t)
+            act = []
+            x = self.x_embedder(x0) + self.pos_embed  # (N, T, D), where T = H * W / patch_size ** 2
+            t = self.t_embedder(t)                     # (N, D)
+            y = self.y_embedder(y, self.training)      # (N, D)
+            c = t + y                                  # (N, D)
+            for block in self.blocks:
+                x = block(x, c)                        # (N, T, D)
+                act.append(x)
+            x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
+            x = self.unpatchify(x)                    # (N, out_channels, H, W)
+            if self.learn_sigma:
+                x, _ = x.chunk(2, dim=1)
+        return x, act
+
+    def _compute_energy(self, x, x0):
+        if self.ebm == 'l2':
+            return -torch.sum(x ** 2, dim=(1, 2, 3)) / 2
+        if self.ebm == 'dot':
+            return torch.sum(x * x0, dim=(1, 2, 3))
+        if self.ebm == 'mean':
+            return torch.sum(x * x0, dim=(1, 2, 3))
+        return torch.zeros(x.shape[0], device=x.device, dtype=x.dtype)
+
+    def forward_energy(self, x0, t, y, train=False):
+        with torch.enable_grad():
+            x0 = x0.detach().requires_grad_(True)
+            x, _ = self._forward_nn(x0, t, y)
+            energy = self._compute_energy(x, x0)
+        return {
+            "input": x0,
+            "energy": energy,
+        }
+
+    def forward_with_cfg_energy(self, x, t, y, cfg_scale, train=False):
+        del cfg_scale  # Guidance is applied on the input-gradient result, not the energy scalar.
+        half = x[: len(x) // 2]
+        combined = torch.cat([half, half], dim=0)
+        return self.forward_energy(combined, t, y, train=train)
+
+    def backward_input_grad(self, energy_state, train=False, cfg_scale=None):
+        x0 = energy_state["input"]
+        energy = energy_state["energy"]
+        with record_function("EBM/Gradient Calculation"):
+            grad = torch.autograd.grad([energy.sum()], [x0], create_graph=train)[0]
+
+        if cfg_scale is None:
+            return grad
+
+        eps, rest = grad[:, :3], grad[:, 3:]
+        cond_eps, uncond_eps = torch.split(eps, len(eps) // 2, dim=0)
+        half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
+        eps = torch.cat([half_eps, half_eps], dim=0)
+        return torch.cat([eps, rest], dim=1)
+
     def forward(self, x0, t, y, return_act=False, get_energy=False, train=False):
         """
         Forward pass of EqM.
@@ -239,43 +297,18 @@ class EqM(nn.Module):
         t: (N,) tensor of diffusion timesteps
         y: (N,) tensor of class labels
         """
-        # this part should be NN calculation
-        with record_function("EBM/NN"):
-            x0.requires_grad_(True)
-            if self.uncond: # removes noise/time conditioning by setting to 0
-                t = torch.zeros_like(t)
-            act = []
-            x = self.x_embedder(x0) + self.pos_embed  # (N, T, D), where T = H * W / patch_size ** 2
-            t = self.t_embedder(t)                   # (N, D)
-            y = self.y_embedder(y, self.training)    # (N, D)
-            c = t + y                                # (N, D)
-            for block in self.blocks:
-                x = block(x, c)                      # (N, T, D)
-                act.append(x)
-            x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
-            x = self.unpatchify(x)                   # (N, out_channels, H, W)
-            if self.learn_sigma:
-                x, _ = x.chunk(2, dim=1)
+        grad_enabled = self.ebm != 'none' or train
+        with torch.set_grad_enabled(grad_enabled):
+            x0 = x0.detach().requires_grad_(self.ebm != 'none')
+            x, act = self._forward_nn(x0, t, y)
 
-        # explicit energy
-        # this part should be gradient calculation
-        with record_function("EBM/Gradient Calculation"):
-            E=0
-            if self.ebm == 'l2':
-                E = -torch.sum(x**2, dim=(1,2,3))/2
-                if E.requires_grad:
-                    x = torch.autograd.grad([E.sum()],[x0],create_graph=train)[0] 
-            if self.ebm == 'dot':
-                E = torch.sum(x*x0, dim=(1,2,3))
-                if E.requires_grad:
-                    x = torch.autograd.grad([E.sum()],[x0],create_graph=train)[0]
-            if self.ebm == 'mean':
-                E = torch.sum(x*x0, dim=(1,2,3))
-                if E.requires_grad:
-                    x = torch.autograd.grad([E.sum()],[x0],create_graph=train)[0]           
+            energy = self._compute_energy(x, x0)
+            if self.ebm != 'none' and energy.requires_grad:
+                x = self.backward_input_grad({"input": x0, "energy": energy}, train=train)
+
         if get_energy:
-            return x, -E
-        if return_act: 
+            return x, -energy
+        if return_act:
             return x, act
         return x
 
