@@ -16,7 +16,7 @@ for STEPS in $(seq 120 10 250); do
     CUDA_VISIBLE_DEVICES=1 torchrun --nnodes=1 --nproc_per_node=1 sample_gd.py \
         --model ${MODEL} \
         --ckpt ${CKPT} \
-        --cross-step \
+        --cross-step-mode cross_step \
         --num-sampling-steps ${STEPS} \
         --folder ${OUTPUT_FOLDER}
 

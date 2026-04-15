@@ -318,6 +318,34 @@ def _run_model_backward_stage(model_backward_fn, energy_state):
     return model_backward_fn(energy_state)
 
 
+def _trace_dependency_row(
+    mode,
+    *,
+    forward_step,
+    forward_gradient_source_step,
+    backward_step,
+    update_step,
+    update_gradient_source_step,
+    stream_slot,
+):
+    def _lag(step_idx, source_idx):
+        if step_idx is None or source_idx is None or source_idx < 0:
+            return -1
+        return step_idx - source_idx
+
+    return {
+        "mode": mode,
+        "forward_step": -1 if forward_step is None else forward_step,
+        "forward_gradient_source_step": -1 if forward_gradient_source_step is None else forward_gradient_source_step,
+        "forward_lag_steps": _lag(forward_step, forward_gradient_source_step),
+        "backward_step": -1 if backward_step is None else backward_step,
+        "update_step": -1 if update_step is None else update_step,
+        "update_gradient_source_step": -1 if update_gradient_source_step is None else update_gradient_source_step,
+        "update_lag_steps": _lag(update_step, update_gradient_source_step),
+        "stream_slot": -1 if stream_slot is None else stream_slot,
+    }
+
+
 def sample_latents(
     xt,
     t,
@@ -333,9 +361,11 @@ def sample_latents(
     mem_tracker=None,
     total=0,
     benchmark_enabled=False,
+    trace_enabled=False,
 ):
     m = torch.zeros_like(xt)
     step_event_pairs = []
+    dependency_trace = []
     loop_start = _cuda_event(xt.device)
     loop_end = _cuda_event(xt.device)
 
@@ -343,7 +373,8 @@ def sample_latents(
         loop_start.record()
 
     with record_function("Sampling_Loop"):
-        if args.cross_step_mode == "approx":
+        if args.cross_step_mode == "stale_update":
+            current_sample_grad_source_step = -1
             with record_function("Model_Inference_Step_ColdStart"):
                 step_start = _cuda_event(xt.device) if benchmark_enabled else None
                 step_end = _cuda_event(xt.device) if benchmark_enabled else None
@@ -374,9 +405,21 @@ def sample_latents(
 
             xt = xt + out * args.stepsize
             t += args.stepsize
+            current_sample_grad_source_step = 0
+            if trace_enabled:
+                dependency_trace.append(_trace_dependency_row(
+                    args.cross_step_mode,
+                    forward_step=0,
+                    forward_gradient_source_step=-1,
+                    backward_step=0,
+                    update_step=0,
+                    update_gradient_source_step=0,
+                    stream_slot=0,
+                ))
 
             for step in range(args.num_sampling_steps - 2):
                 out_prev = out
+                model_step_idx = step + 1
                 step_start = _cuda_event(xt.device) if benchmark_enabled else None
                 step_end = _cuda_event(xt.device) if benchmark_enabled else None
                 with record_function("Model_Inference_Step"):
@@ -403,18 +446,32 @@ def sample_latents(
                             quant_metrics[qt].append((step + 1, norm_l2))
 
                 update_out = out if step == 0 else out_prev
+                update_source_step = model_step_idx if step == 0 else model_step_idx - 1
+                forward_source_step = current_sample_grad_source_step
                 if args.sampler == 'ngd':
                     m = update_out
                 xt = xt + update_out * args.stepsize
                 t += args.stepsize
+                current_sample_grad_source_step = update_source_step
+                if trace_enabled:
+                    dependency_trace.append(_trace_dependency_row(
+                        args.cross_step_mode,
+                        forward_step=model_step_idx,
+                        forward_gradient_source_step=forward_source_step,
+                        backward_step=model_step_idx,
+                        update_step=model_step_idx,
+                        update_gradient_source_step=update_source_step,
+                        stream_slot=0,
+                    ))
 
                 if total == 0 and step % 50 == 0 and mem_tracker is not None:
                     mem_tracker.track_step(step)
-        elif args.cross_step_mode == "stream_exact":
+        elif args.cross_step_mode == "multistream_exact":
             compute_stream = torch.cuda.Stream(device=xt.device)
             inputs_ready_event = torch.cuda.Event()
             outputs_ready_event = torch.cuda.Event()
             default_stream = torch.cuda.current_stream()
+            current_sample_grad_source_step = -1
 
             with record_function("Model_Inference_Step_ColdStart"):
                 step_start = _cuda_event(xt.device) if benchmark_enabled else None
@@ -434,12 +491,25 @@ def sample_latents(
             next_xt = xt + out * args.stepsize
             next_t = t + args.stepsize
             update_out = out
+            next_sample_grad_source_step = 0
+            if trace_enabled:
+                dependency_trace.append(_trace_dependency_row(
+                    args.cross_step_mode,
+                    forward_step=0,
+                    forward_gradient_source_step=-1,
+                    backward_step=0,
+                    update_step=0,
+                    update_gradient_source_step=0,
+                    stream_slot=0,
+                ))
 
             for step in range(args.num_sampling_steps - 2):
+                model_step_idx = step + 1
                 with record_function("CrossStep_Prepare_Next_Inputs"):
                     xt_for_compute = next_xt
                     t_for_compute = next_t
                     m_for_compute = m
+                    forward_source_step = next_sample_grad_source_step
                     inputs_ready_event.record(default_stream)
 
                 step_start = _cuda_event(xt.device) if benchmark_enabled else None
@@ -475,16 +545,27 @@ def sample_latents(
                 update_out = out
                 next_xt = xt + update_out * args.stepsize
                 next_t = t + args.stepsize
+                next_sample_grad_source_step = model_step_idx
+                if trace_enabled:
+                    dependency_trace.append(_trace_dependency_row(
+                        args.cross_step_mode,
+                        forward_step=model_step_idx,
+                        forward_gradient_source_step=forward_source_step,
+                        backward_step=model_step_idx,
+                        update_step=model_step_idx,
+                        update_gradient_source_step=model_step_idx,
+                        stream_slot=0,
+                    ))
 
             xt = next_xt
             t = next_t
-        elif args.cross_step_mode == "stream_approx":
+        elif args.cross_step_mode == "cross_step":
             if args.ebm != "dot":
-                raise ValueError("cross-step-mode=stream_approx currently requires --ebm dot")
+                raise ValueError("cross-step-mode=cross_step currently requires --ebm dot")
             if args.sampler != "gd":
-                raise ValueError("cross-step-mode=stream_approx currently requires --sampler gd")
+                raise ValueError("cross-step-mode=cross_step currently requires --sampler gd")
             if model_energy_fn is None or model_backward_fn is None:
-                raise ValueError("stream_approx requires split forward/backward model functions")
+                raise ValueError("cross_step requires split forward/backward model functions")
 
             num_updates = max(args.num_sampling_steps - 1, 0)
             if num_updates == 0:
@@ -496,7 +577,7 @@ def sample_latents(
                 ]
                 default_stream = torch.cuda.current_stream()
 
-                def launch_step_async(x_in, t_in, step_idx):
+                def launch_step_async(x_in, t_in, step_idx, input_grad_source_step):
                     stream = compute_streams[step_idx % len(compute_streams)]
                     done_event = torch.cuda.Event()
                     step_start = _cuda_event(xt.device) if benchmark_enabled else None
@@ -512,53 +593,83 @@ def sample_latents(
                             step_end.record(stream)
                         done_event.record(stream)
                     return {
+                        "step_idx": step_idx,
+                        "input_grad_source_step": input_grad_source_step,
                         "grad": grad,
                         "done_event": done_event,
                         "step_start": step_start,
                         "step_end": step_end,
+                        "stream_slot": step_idx % len(compute_streams),
                     }
 
                 # Warmup step 0: exact.
-                step0 = launch_step_async(xt, t, 0)
+                step0 = launch_step_async(xt, t, 0, -1)
                 with record_function("CrossStep_Wait"):
                     default_stream.wait_event(step0["done_event"])
                 grad0 = step0["grad"]
                 _append_timing_pair(step_event_pairs, step0["step_start"], step0["step_end"])
                 xt = xt + grad0 * args.stepsize
                 t = t + args.stepsize
+                current_sample_grad_source_step = 0
+                if trace_enabled:
+                    dependency_trace.append(_trace_dependency_row(
+                        args.cross_step_mode,
+                        forward_step=0,
+                        forward_gradient_source_step=-1,
+                        backward_step=0,
+                        update_step=0,
+                        update_gradient_source_step=0,
+                        stream_slot=step0["stream_slot"],
+                    ))
 
                 if num_updates == 1:
                     pass
                 else:
-                    pending_step = launch_step_async(xt, t, 1)
+                    pending_step = launch_step_async(xt, t, 1, current_sample_grad_source_step)
                     lag_grad = grad0
+                    lag_grad_step = 0
                     curr_xt = xt
                     curr_t = t
 
                     for step in range(1, num_updates):
                         with record_function("CrossStep_Update"):
+                            used_grad_step = lag_grad_step
                             next_xt = curr_xt + lag_grad * args.stepsize
                             next_t = curr_t + args.stepsize
+                            next_sample_grad_source_step = used_grad_step
 
                         next_pending_step = None
                         if step < num_updates - 1:
-                            next_pending_step = launch_step_async(next_xt, next_t, step + 1)
+                            next_pending_step = launch_step_async(next_xt, next_t, step + 1, next_sample_grad_source_step)
 
                         with record_function("CrossStep_Wait"):
                             default_stream.wait_event(pending_step["done_event"])
 
                         _append_timing_pair(step_event_pairs, pending_step["step_start"], pending_step["step_end"])
                         lag_grad = pending_step["grad"]
+                        lag_grad_step = pending_step["step_idx"]
                         xt = next_xt
                         t = next_t
                         curr_xt = next_xt
                         curr_t = next_t
+                        current_sample_grad_source_step = next_sample_grad_source_step
+                        if trace_enabled:
+                            dependency_trace.append(_trace_dependency_row(
+                                args.cross_step_mode,
+                                forward_step=pending_step["step_idx"],
+                                forward_gradient_source_step=pending_step["input_grad_source_step"],
+                                backward_step=pending_step["step_idx"],
+                                update_step=step,
+                                update_gradient_source_step=used_grad_step,
+                                stream_slot=pending_step["stream_slot"],
+                            ))
 
                         if total == 0 and step % 50 == 0 and mem_tracker is not None:
                             mem_tracker.track_step(step)
 
                         pending_step = next_pending_step
         else:
+            current_sample_grad_source_step = -1
             for step in range(args.num_sampling_steps - 1):
                 step_start = _cuda_event(xt.device) if benchmark_enabled else None
                 step_end = _cuda_event(xt.device) if benchmark_enabled else None
@@ -589,6 +700,18 @@ def sample_latents(
                     m = out
                 xt = xt + out * args.stepsize
                 t += args.stepsize
+                update_source_step = step
+                if trace_enabled:
+                    dependency_trace.append(_trace_dependency_row(
+                        args.cross_step_mode,
+                        forward_step=step,
+                        forward_gradient_source_step=current_sample_grad_source_step,
+                        backward_step=step,
+                        update_step=step,
+                        update_gradient_source_step=update_source_step,
+                        stream_slot=0,
+                    ))
+                current_sample_grad_source_step = update_source_step
 
                 if total == 0 and step % 50 == 0 and mem_tracker is not None:
                     mem_tracker.track_step(step)
@@ -599,6 +722,7 @@ def sample_latents(
     return xt, {
         "step_timings_ms": _finalize_timing_pairs(step_event_pairs),
         "sampling_loop_ms": _elapsed_ms(loop_start, loop_end),
+        "dependency_trace": dependency_trace,
     }
 
 
@@ -743,6 +867,7 @@ def main(args):
 
     benchmark_rows = []
     drift_rows = []
+    dependency_trace_rows = []
         
     # To make things evenly-divisible, we'll sample a bit more than we need and then discard the extra samples:
     total_samples = int(math.ceil(args.num_fid_samples / args.global_batch_size) * args.global_batch_size)
@@ -774,7 +899,7 @@ def main(args):
         )
 
     with profiler_ctx as prof:
-        for _ in pbar:
+        for iteration_idx in pbar:
             sampling_grad_ctx = torch.enable_grad() if args.ebm != 'none' else torch.no_grad()
             with sampling_grad_ctx:
                 z = torch.randn(n, 4, latent_size, latent_size, device=device)
@@ -809,7 +934,14 @@ def main(args):
                     mem_tracker=mem_tracker,
                     total=total,
                     benchmark_enabled=args.benchmark,
+                    trace_enabled=(args.benchmark or args.save_cross_step_trace),
                 )
+                if rank == 0 and timing_info["dependency_trace"]:
+                    for row in timing_info["dependency_trace"]:
+                        dependency_trace_rows.append({
+                            "iteration": iteration_idx,
+                            **row,
+                        })
 
                 if args.compare_baseline and args.cross_step_mode != "none":
                     seq_args = argparse.Namespace(**vars(args))
@@ -851,6 +983,7 @@ def main(args):
                     steady_state = step_timings_ms[1:] if len(step_timings_ms) > 1 else []
                     benchmark_rows.append({
                         "iteration": len(benchmark_rows),
+                        "cross_step_mode": args.cross_step_mode,
                         "sampling_loop_ms": timing_info["sampling_loop_ms"],
                         "step_count": len(step_timings_ms),
                         "warmup_step_ms": warmup_ms,
@@ -989,6 +1122,22 @@ def main(args):
         print(f"  Median rel L2: {statistics.median(rel_l2_vals):.6f}")
         print(f"  Saved drift CSV to {drift_csv}")
 
+    if rank == 0 and dependency_trace_rows:
+        trace_csv = f"{args.folder}/cross_step_trace.csv"
+        with open(trace_csv, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(dependency_trace_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(dependency_trace_rows)
+        forward_lag_vals = [int(row["forward_lag_steps"]) for row in dependency_trace_rows if int(row["forward_lag_steps"]) >= 0]
+        update_lag_vals = [int(row["update_lag_steps"]) for row in dependency_trace_rows if int(row["update_lag_steps"]) >= 0]
+        print("\n[benchmark] Cross-Step Dependency Trace")
+        print(f"  Rows: {len(dependency_trace_rows)}")
+        if forward_lag_vals:
+            print(f"  Forward lag min/max: {min(forward_lag_vals)} / {max(forward_lag_vals)}")
+        if update_lag_vals:
+            print(f"  Update lag min/max: {min(update_lag_vals)} / {max(update_lag_vals)}")
+        print(f"  Saved dependency trace CSV to {trace_csv}")
+
     if rank == 0 and not args.skip_npz:
         print(f"Creating .npz file with {args.num_fid_samples} samples")
         create_npz_from_sample_folder(args.folder, args.num_fid_samples)
@@ -1026,10 +1175,19 @@ if __name__ == "__main__":
 
     # [Added] Cross-step execution modes
     parser.add_argument("--cross-step", action='store_true',
-                        help="Backward-compatible alias for --cross-step-mode approx")
+                        help="Alias for the paper-style pipeline mode: --cross-step-mode cross_step")
     parser.add_argument("--cross-step-mode", type=str, default="none",
-                        choices=["none", "approx", "stream", "stream_exact", "stream_approx"],
-                        help="Cross-step mode: none=sequential baseline, approx=stale-update path, stream/stream_exact=exact multistream prototype, stream_approx=paper-style approximate F/B pipeline")
+                        choices=[
+                            "none",
+                            "stale_update",
+                            "multistream_exact",
+                            "cross_step",
+                            "approx",
+                            "stream",
+                            "stream_exact",
+                            "stream_approx",
+                        ],
+                        help="Cross-step mode: none=sequential baseline, stale_update=old lagged-update baseline, multistream_exact=exact multistream prototype, cross_step=paper-style approximate F/B pipeline")
 
     # [Added] Memory Profiling Argument
     parser.add_argument("--memory-profile", action='store_true',
@@ -1041,6 +1199,8 @@ if __name__ == "__main__":
                         help="Quantization types to compare against full precision (e.g. --compare-quant nf4 fp4 int8 fp8)")
     parser.add_argument("--benchmark", action='store_true',
                         help="Record CUDA-event timing for the sampling loop and save benchmark CSVs")
+    parser.add_argument("--save-cross-step-trace", action='store_true',
+                        help="Save a per-step dependency trace showing which earlier gradient each update consumed")
     parser.add_argument("--compare-baseline", action='store_true',
                         help="When used with --cross-step, also run a sequential reference on the same inputs and save drift metrics")
     parser.add_argument("--skip-save", action='store_true',
@@ -1051,7 +1211,12 @@ if __name__ == "__main__":
     parse_transport_args(parser)
     args = parser.parse_args()
     if args.cross_step and args.cross_step_mode == "none":
-        args.cross_step_mode = "approx"
-    if args.cross_step_mode == "stream":
-        args.cross_step_mode = "stream_exact"
+        args.cross_step_mode = "cross_step"
+    legacy_mode_aliases = {
+        "approx": "stale_update",
+        "stream": "multistream_exact",
+        "stream_exact": "multistream_exact",
+        "stream_approx": "cross_step",
+    }
+    args.cross_step_mode = legacy_mode_aliases.get(args.cross_step_mode, args.cross_step_mode)
     main(args)
